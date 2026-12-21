@@ -1,148 +1,147 @@
 #include <Wire.h>
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_Sensor.h>
+#include <DFRobotDFPlayerMini.h>
 #include <math.h>
 
-// =================================
+// =====================================
 // 腳位設定
-// =================================
+// =====================================
 
-#define LED_PIN     25
-#define BUTTON_PIN  27
-#define SDA_PIN     21
-#define SCL_PIN     22
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+#define DF_RX 16
+#define DF_TX 17
+
+#define BUTTON_PIN 27
+
+// =====================================
+// 建立物件
+// =====================================
 
 Adafruit_MPU6050 mpu;
 
-// =================================
-// 測試參數
-// =================================
+HardwareSerial mp3Serial(2);
+DFRobotDFPlayerMini player;
 
-float swing_threshold = 80.0f;
-float hit_threshold = 2.5f;
+// =====================================
+// 動作判斷參數
+// =====================================
 
-// 撞擊輔助判斷參數
-float strong_hit_threshold = 4.0f;
-float gyro_drop_threshold = 60.0f;
+#define SWING_THRESHOLD 80.0
+#define HIT_DELTA 2.5
+#define HIT_GYRO_DROP 60.0
+#define HARD_HIT 4.0
 
-const uint32_t SWING_HOLD = 500;
-const uint32_t HIT_COOLDOWN = 1000;
-const uint32_t BREATH_PERIOD = 3000;
-const uint32_t SAMPLE_PERIOD = 5;
+#define SWING_COOLDOWN 500
+#define HIT_COOLDOWN 1000
 
-// =================================
-// 系統狀態
-// =================================
+// =====================================
+// 音效長度（ms）
+// =====================================
 
-enum SaberState
-{
-    OFF,
-    IDLE,
-    SWING,
-    HIT
-};
+#define START_TIME 2400
+#define SWING_TIME 550
+#define HIT_TIME 650
+#define OFF_TIME 1350
 
-SaberState state = OFF;
+// =====================================
+// 系統變數
+// =====================================
 
-bool saber_on = false;
-bool mpu_ok = false;
-bool first_sample = true;
+bool powerOn = false;
+bool lastButton = HIGH;
+bool idlePlaying = false;
+bool firstSample = true;
 
-bool last_button = HIGH;
-
-uint32_t button_tick = 0;
-uint32_t swing_tick = 0;
-uint32_t hit_tick = 0;
-uint32_t last_sample = 0;
-uint32_t last_report = 0;
-
-float gyro = 0;
-float prev_gyro = 0;
+int volume = 15;
 
 float accel = 0;
-float prev_accel = 0;
+float gyro = 0;
 
-float delta_accel = 0;
-float gyro_drop = 0;
+float prevAccel = 0;
+float prevGyro = 0;
 
-// =================================
-// PWM 亮度控制
-// =================================
+float deltaAccel = 0;
+float gyroDrop = 0;
 
-void LED_Set(int percent)
+unsigned long lastButtonTime = 0;
+unsigned long lastSwingTime = 0;
+unsigned long lastHitTime = 0;
+
+unsigned long soundStart = 0;
+unsigned long soundDuration = 0;
+
+unsigned long lastSample = 0;
+unsigned long lastPrint = 0;
+
+// =====================================
+// 播放指定音效
+// =====================================
+
+void Play_Sound(int track, unsigned long duration)
 {
-    percent = constrain(percent, 0, 100);
+    player.disableLoop();
+    player.playMp3Folder(track);
 
-    int duty = percent * 255 / 100;
+    soundStart = millis();
+    soundDuration = duration;
 
-    ledcWrite(LED_PIN, duty);
+    idlePlaying = false;
 }
 
-// =================================
-// 呼吸燈
-// =================================
+// =====================================
+// 靜止音效循環
+// =====================================
 
-void LED_Breath(uint32_t now)
+void Play_Idle()
 {
-    uint32_t t = now % BREATH_PERIOD;
+    player.playMp3Folder(2);
+    player.enableLoop();
 
-    int brightness;
+    idlePlaying = true;
 
-    if (t < 1500)
-    {
-        brightness = 5 + t * 20 / 1500;
-    }
-    else
-    {
-        brightness =
-            25 - (t - 1500) * 20 / 1500;
-    }
-
-    LED_Set(brightness);
+    Serial.println("IDLE SOUND");
 }
 
-// =================================
+// =====================================
 // 按鍵控制
-// =================================
+// =====================================
 
-void Button_Process(uint32_t now)
+void Button_Process()
 {
     bool button = digitalRead(BUTTON_PIN);
 
-    if (last_button == HIGH &&
-        button == LOW &&
-        now - button_tick >= 200)
+    if (lastButton == HIGH && button == LOW)
     {
-        button_tick = now;
-
-        saber_on = !saber_on;
-
-        if (saber_on)
+        if (millis() - lastButtonTime >= 200)
         {
-            state = IDLE;
+            lastButtonTime = millis();
 
-            first_sample = true;
+            powerOn = !powerOn;
 
-            hit_tick = now;
+            if (powerOn)
+            {
+                Play_Sound(1, START_TIME);
 
-            Serial.println("SABER ON");
-        }
-        else
-        {
-            state = OFF;
+                Serial.println("POWER ON");
+            }
+            else
+            {
+                Play_Sound(5, OFF_TIME);
 
-            LED_Set(0);
-
-            Serial.println("SABER OFF");
+                Serial.println("POWER OFF");
+            }
         }
     }
 
-    last_button = button;
+    lastButton = button;
 }
 
-// =================================
-// 六軸感測器讀取
-// =================================
+// =====================================
+// MPU6050 資料讀取
+// =====================================
 
 void MPU_Read()
 {
@@ -150,208 +149,166 @@ void MPU_Read()
 
     mpu.getEvent(&a, &g, &temp);
 
-    // 三軸角速度合成
-    // rad/s 轉換成 deg/s
-
-    gyro = sqrtf(
-        g.gyro.x * g.gyro.x +
-        g.gyro.y * g.gyro.y +
-        g.gyro.z * g.gyro.z
-    ) * 57.2958f;
-
-    // 三軸加速度合成
-    // m/s^2 轉換成 g
+    // 加速度：m/s² 轉換為 g
 
     accel = sqrtf(
         a.acceleration.x * a.acceleration.x +
         a.acceleration.y * a.acceleration.y +
         a.acceleration.z * a.acceleration.z
-    ) / 9.80665f;
+    ) / 9.80665;
 
-    // 避免第一次讀取誤判
+    // 角速度：rad/s 轉換為 degree/s
 
-    if (first_sample)
+    gyro = sqrtf(
+        g.gyro.x * g.gyro.x +
+        g.gyro.y * g.gyro.y +
+        g.gyro.z * g.gyro.z
+    ) * 180.0 / PI;
+
+    if (firstSample)
     {
-        prev_accel = accel;
-        prev_gyro = gyro;
-
-        first_sample = false;
+        prevAccel = accel;
+        prevGyro = gyro;
+        firstSample = false;
     }
 
-    // 加速度瞬間變化
+    deltaAccel = fabsf(accel - prevAccel);
 
-    delta_accel = fabsf(
-        accel - prev_accel
-    );
+    gyroDrop = prevGyro - gyro;
 
-    // 角速度瞬間下降量
-
-    gyro_drop = prev_gyro - gyro;
-
-    prev_accel = accel;
-    prev_gyro = gyro;
+    prevAccel = accel;
+    prevGyro = gyro;
 }
 
-// =================================
+// =====================================
 // 動作判斷
-// =================================
+// =====================================
 
-void Motion_Detect(uint32_t now)
+void Motion_Detect()
 {
-    if (!saber_on || state == HIT)
-    {
+    if (!powerOn)
         return;
-    }
 
-    // 一般撞擊：
-    // 加速度突變 + 角速度突然下降
-    // 或低角速度下受到撞擊
+    unsigned long now = millis();
 
-    bool normal_hit =
-        delta_accel >= hit_threshold &&
-        (
-            gyro_drop >= gyro_drop_threshold ||
-            gyro < swing_threshold
-        );
+    // 音效播放期間暫停動作觸發
 
-    // 強烈撞擊：
-    // 非常大的加速度瞬間變化
-
-    bool strong_hit =
-        delta_accel >= strong_hit_threshold;
+    if (!idlePlaying)
+        return;
 
     // 撞擊判斷
 
-    if ((normal_hit || strong_hit) &&
-        now - hit_tick >= HIT_COOLDOWN)
+    bool normalHit =
+        deltaAccel >= HIT_DELTA &&
+        gyroDrop >= HIT_GYRO_DROP;
+
+    bool hardHit =
+        deltaAccel >= HARD_HIT;
+
+    if ((normalHit || hardHit) &&
+        now - lastHitTime >= HIT_COOLDOWN)
     {
-        state = HIT;
+        lastHitTime = now;
 
-        hit_tick = now;
+        Play_Sound(4, HIT_TIME);
 
-        Serial.println("EVENT HIT");
+        Serial.println("HIT");
 
         return;
     }
 
-    // 正常揮動
-    // 不再區分快揮、慢揮
+    // 揮動判斷
 
-    if (gyro >= swing_threshold)
+    if (gyro >= SWING_THRESHOLD &&
+        now - lastSwingTime >= SWING_COOLDOWN)
     {
-        if (state != SWING)
+        lastSwingTime = now;
+
+        Play_Sound(3, SWING_TIME);
+
+        Serial.println("SWING");
+    }
+}
+
+// =====================================
+// 音效狀態控制
+// =====================================
+
+void Sound_Process()
+{
+    if (!powerOn)
+        return;
+
+    if (!idlePlaying &&
+        millis() - soundStart >= soundDuration)
+    {
+        Play_Idle();
+    }
+}
+
+// =====================================
+// UART 音量控制
+// =====================================
+
+void Volume_Process()
+{
+    if (Serial.available())
+    {
+        char cmd = Serial.read();
+
+        if (cmd == '+')
         {
-            Serial.println("EVENT SWING");
+            volume = min(volume + 1, 30);
+
+            player.volume(volume);
+
+            Serial.print("Volume: ");
+            Serial.println(volume);
         }
 
-        state = SWING;
+        else if (cmd == '-')
+        {
+            volume = max(volume - 1, 0);
 
-        swing_tick = now;
-    }
+            player.volume(volume);
 
-    // 揮動停止後維持500ms
-
-    else if (state == SWING &&
-             now - swing_tick >= SWING_HOLD)
-    {
-        state = IDLE;
+            Serial.print("Volume: ");
+            Serial.println(volume);
+        }
     }
 }
 
-// =================================
-// LED 燈效
-// =================================
-
-void LED_Process(uint32_t now)
-{
-    switch (state)
-    {
-        case OFF:
-
-            LED_Set(0);
-
-            break;
-
-        case IDLE:
-
-            LED_Breath(now);
-
-            break;
-
-        case SWING:
-
-            LED_Set(100);
-
-            break;
-
-        case HIT:
-
-            uint32_t t = now - hit_tick;
-
-            if (t < 600)
-            {
-                if ((t / 100) % 2 == 0)
-                {
-                    LED_Set(100);
-                }
-                else
-                {
-                    LED_Set(0);
-                }
-            }
-            else
-            {
-                state = IDLE;
-                LED_Breath(now);
-            }
-
-            break;
-    }
-}
-
-// =================================
-// UART 數值監測
-// =================================
+// =====================================
+// 顯示感測器數值
+// =====================================
 
 void Print_Status()
 {
-    Serial.print("GYRO: ");
-    Serial.print(gyro, 1);
-
-    Serial.print("  ACCEL: ");
-    Serial.print(accel, 2);
-
-    Serial.print("  DELTA: ");
-    Serial.print(delta_accel, 2);
-
-    Serial.print("  DROP: ");
-    Serial.print(gyro_drop, 1);
-
-    Serial.print("  MODE: ");
-
-    switch (state)
+    if (millis() - lastPrint >= 200)
     {
-        case OFF:
-            Serial.println("OFF");
-            break;
+        lastPrint = millis();
 
-        case IDLE:
-            Serial.println("IDLE");
-            break;
+        Serial.print("Accel: ");
+        Serial.print(accel, 2);
 
-        case SWING:
-            Serial.println("SWING");
-            break;
+        Serial.print(" g");
 
-        case HIT:
-            Serial.println("HIT");
-            break;
+        Serial.print(" | Gyro: ");
+        Serial.print(gyro, 1);
+
+        Serial.print(" deg/s");
+
+        Serial.print(" | Delta: ");
+        Serial.print(deltaAccel, 2);
+
+        Serial.print(" | Gyro Drop: ");
+        Serial.println(gyroDrop, 1);
     }
 }
 
-// =================================
-// 系統初始化
-// =================================
+// =====================================
+// 初始化
+// =====================================
 
 void setup()
 {
@@ -359,83 +316,76 @@ void setup()
 
     pinMode(BUTTON_PIN, INPUT_PULLUP);
 
-    // PWM 1000Hz、8bit
-
-    ledcAttach(LED_PIN, 1000, 8);
-
-    LED_Set(0);
-
-    // I2C 初始化
+    // MPU6050 初始化
 
     Wire.begin(SDA_PIN, SCL_PIN);
 
-    Wire.setClock(400000);
-
-    mpu_ok = mpu.begin(0x68, &Wire);
-
-    if (mpu_ok)
-    {
-        Serial.println("MPU6050 OK");
-
-        // 加速度量測範圍 ±8g
-
-        mpu.setAccelerometerRange(
-            MPU6050_RANGE_8_G
-        );
-
-        // 角速度量測範圍 ±1000 deg/s
-
-        mpu.setGyroRange(
-            MPU6050_RANGE_1000_DEG
-        );
-
-        // 濾波頻寬
-
-        mpu.setFilterBandwidth(
-            MPU6050_BAND_94_HZ
-        );
-    }
-    else
+    if (!mpu.begin())
     {
         Serial.println("MPU6050 ERROR");
+
+        while (1)
+        {
+            delay(100);
+        }
     }
+
+    mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
+
+    mpu.setGyroRange(MPU6050_RANGE_1000_DEG);
+
+    mpu.setFilterBandwidth(MPU6050_BAND_94_HZ);
+
+    Serial.println("MPU6050 OK");
+
+    // DFPlayer 初始化
+
+    mp3Serial.begin(
+        9600,
+        SERIAL_8N1,
+        DF_RX,
+        DF_TX
+    );
+
+    delay(1500);
+
+    if (!player.begin(mp3Serial))
+    {
+        Serial.println("DFPlayer ERROR");
+
+        while (1)
+        {
+            delay(100);
+        }
+    }
+
+    player.volume(volume);
+
+    Serial.println("DFPlayer OK");
 
     Serial.println("SYSTEM READY");
 }
 
-// =================================
+// =====================================
 // 主程式
-// =================================
+// =====================================
 
 void loop()
 {
-    uint32_t now = millis();
+    Button_Process();
 
-    Button_Process(now);
+    Volume_Process();
 
-    // 每5ms讀取感測器
+    Sound_Process();
 
-    if (saber_on &&
-        mpu_ok &&
-        now - last_sample >= SAMPLE_PERIOD)
+    if (millis() - lastSample >= 5)
     {
-        last_sample = now;
+        lastSample = millis();
 
         MPU_Read();
 
-        Motion_Detect(now);
+        Motion_Detect();
     }
 
-    // 持續更新LED
-
-    LED_Process(now);
-
-    // 每200ms輸出監測數值
-
-    if (now - last_report >= 200)
-    {
-        last_report = now;
-
-        Print_Status();
-    }
+    Print_Status();
 }
